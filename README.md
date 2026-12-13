@@ -15,7 +15,7 @@ java -cp build ReliabilityTests
 java -cp build InterruptedSend
 ```
 
-Skip the first command if the directory exists. A successful test run ends with `Checks passed: 38`. The example simulates a dropped connection and a late receipt.
+Skip the first command if the directory exists. A successful test run ends with `Checks passed: 52`. The example simulates a dropped connection and a late receipt.
 
 ```text
 After timeout: UNCERTAIN
@@ -68,6 +68,12 @@ Capture the chat object when dictation starts. Pass the final transcript to that
 - An acknowledgement arriving first clears the unchanged sent draft. If dictation arrives first, the full edited draft survives the acknowledgement. Let the user review it before sending again.
 
 On logout, stop callbacks and call `store.clear()`. This discards stored drafts and active attempts. Old chat objects ignore edits and receipts, `canBegin()` returns false and `begin()` returns null. A new lookup creates a fresh chat. Keep callbacks tied to their original chat object so a late callback cannot acquire a fresh one.
+
+## Find unfinished conversations
+
+Use `store.pending("work")` to build a local list of conversations that might be missing from the current page of server history. The result contains only session IDs for that profile, in the order they were first opened in this store. A session qualifies when it has a nonblank draft or an unresolved send. Even if the user clears the editor after a timeout, the session remains listed until its delivery is resolved.
+
+The list is immutable. Refresh it after edits and receipts, and discard it on logout. The store serializes this lookup with `clear()` and samples each chat separately. Individual chats may change as the list is built. Check the current chat state before acting. Listing a session never resends a message, unlocks a chat or contacts a server.
 
 ## Read history
 

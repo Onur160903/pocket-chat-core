@@ -35,6 +35,9 @@ public final class ReliabilityTests {
         test("Blank input", !chat.canBegin() && chat.begin() == null && chat.delivery() == READY);
         chat.edit("\u2003\u00a0\u202f");
         test("Unicode spaces alone cannot start a send", !chat.canBegin() && chat.begin() == null);
+        chat.edit("\u0085");
+        test("Unicode next line alone is blank", !chat.canBegin() && chat.begin() == null
+                && !chat.appendDraft("\u0085"));
         chat.edit("first");
         Attempt first = chat.begin();
         test("One outstanding attempt", chat.begin() == null && chat.delivery() == SENDING);
@@ -134,11 +137,57 @@ public final class ReliabilityTests {
         mustReject("Reserved profile", () -> store.get("all", "1"));
     }
 
+    private static void pendingSessions() {
+        Store store = new Store();
+        test("Unused profile has no pending sessions", store.pending("work").isEmpty());
+        mustReject("Pending rejects null profile", () -> store.pending(null));
+        mustReject("Pending rejects invalid profile", () -> store.pending("one/two"));
+        mustReject("Pending rejects reserved profile", () -> store.pending("all"));
+        ConversationState a = store.get("work", "z");
+        ConversationState b = store.get("work", "a");
+        store.get("home", "other").edit("hidden");
+        store.get("home", "z").edit("hidden");
+        a.edit("\u00a0\u0085\u202f");
+        test("Pending skips blank drafts and other profiles", store.pending("work").isEmpty());
+        b.edit("second");
+        a.appendDraft("first");
+        store.get("work", "z");
+        List<String> snapshot = store.pending("work");
+        test("Pending lists IDs once in first-open order", snapshot.equals(Arrays.asList("z", "a")));
+        boolean immutable = false;
+        try {
+            snapshot.set(0, "changed");
+        } catch (UnsupportedOperationException expected) {
+            immutable = true;
+        }
+        test("Pending IDs are immutable", immutable);
+        Attempt sent = a.begin();
+        a.edit("");
+        b.edit("");
+        test("An in-flight send stays visible with an empty draft",
+                store.pending("work").equals(Arrays.asList("z")) && a.delivery() == SENDING);
+        a.uncertain(sent);
+        test("An uncertain send stays visible without unlocking",
+                store.pending("work").equals(Arrays.asList("z")) && a.delivery() == UNCERTAIN);
+        test("Receipt removes a resolved send from pending",
+                a.accepted(sent) && store.pending("work").isEmpty());
+        b.edit("keep");
+        Attempt rejected = b.begin();
+        test("Rejected draft is still pending",
+                b.rejected(rejected) && store.pending("work").equals(Arrays.asList("a")));
+        store.clear();
+        b.edit("stale");
+        test("Clearing the store isolates the next account",
+                store.pending("home").isEmpty() && store.pending("work").isEmpty()
+                && snapshot.equals(Arrays.asList("z", "a")));
+    }
+
     private static void races() throws Exception {
         ExecutorService workers = Executors.newFixedThreadPool(3);
         try {
             int preservedEdits = 0;
             int invalidatedChats = 0;
+            int isolatedLists = 0;
             for (int i = 0; i < 100; i++) {
                 Store store = new Store();
                 ConversationState chat = store.get("home", "1");
@@ -168,6 +217,8 @@ public final class ReliabilityTests {
                 }
 
                 Attempt last = chat.begin();
+                store.get("work", "1").edit("one");
+                store.get("work", "2").edit("two");
                 CountDownLatch logout = new CountDownLatch(1);
                 Future<?> clear = workers.submit(() -> {
                     logout.await();
@@ -183,9 +234,16 @@ public final class ReliabilityTests {
                     chat.begin();
                     return null;
                 });
+                Future<List<String>> listing = workers.submit(() -> {
+                    logout.await();
+                    return store.pending("work");
+                });
                 logout.countDown();
                 clear.get(5, TimeUnit.SECONDS);
                 callback.get(5, TimeUnit.SECONDS);
+                List<String> ids = listing.get(5, TimeUnit.SECONDS);
+                if ((ids.isEmpty() || ids.equals(Arrays.asList("1", "2")))
+                        && store.pending("work").isEmpty()) isolatedLists++;
                 if (last != null && chat.draft().isEmpty() && !chat.canBegin() && chat.begin() == null
                         && !chat.accepted(last) && !chat.rejected(last) && store.get("home", "1") != chat) {
                     invalidatedChats++;
@@ -193,6 +251,7 @@ public final class ReliabilityTests {
             }
             test("Concurrent dictations and receipt preserve both edits", preservedEdits == 100);
             test("Racing logout prevents stale callbacks from restoring a draft", invalidatedChats == 100);
+            test("Pending cannot observe a partial logout", isolatedLists == 100);
         } finally {
             workers.shutdownNow();
         }
@@ -243,6 +302,7 @@ public final class ReliabilityTests {
         drafts();
         dictation();
         recovery();
+        pendingSessions();
         history();
         concurrency();
         races();
