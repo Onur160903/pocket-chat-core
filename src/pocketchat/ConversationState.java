@@ -25,18 +25,33 @@ public final class ConversationState {
     private long revision;
     private Delivery delivery = Delivery.READY;
     private Attempt active;
+    private boolean invalidated;
 
     public synchronized void edit(String text) {
+        if (invalidated) return;
         draft = Objects.requireNonNull(text, "text");
         revision++;
+    }
+
+    /** Append a dictation as one edit. Blank results leave the revision unchanged. */
+    public synchronized boolean appendDraft(String text) {
+        if (invalidated || text == null || blank(text)) return false;
+        draft = blank(draft) ? text : draft + "\n" + text;
+        revision++;
+        return true;
     }
 
     public synchronized String draft() { return draft; }
     public synchronized Delivery delivery() { return delivery; }
 
-    /** Returns null for a blank draft, an unresolved send or a second tap. */
+    /** A UI hint only. The send action must still check the result of begin(). */
+    public synchronized boolean canBegin() {
+        return !invalidated && delivery == Delivery.READY && !blank(draft);
+    }
+
+    /** Returns null for a detached chat, a blank draft or an unresolved send. */
     public synchronized Attempt begin() {
-        if (delivery != Delivery.READY || blank(draft)) return null;
+        if (!canBegin()) return null;
         active = new Attempt(draft, revision);
         delivery = Delivery.SENDING;
         return active;
@@ -83,6 +98,13 @@ public final class ConversationState {
         delivery = Delivery.READY;
     }
 
+    // Store takes the store lock first, then one chat lock. No chat calls back into Store.
+    private synchronized void invalidate() {
+        invalidated = true;
+        draft = "";
+        finish();
+    }
+
     /** Allocate one store per authenticated account and server. */
     public static final class Store {
         private final Map<String, Map<String, ConversationState>> profiles = new HashMap<>();
@@ -107,7 +129,12 @@ public final class ConversationState {
             return state;
         }
 
-        /** Detach stored chats at logout. Callers must also discard their references. */
-        public synchronized void clear() { profiles.clear(); }
+        /** Invalidate every stored instance before allowing another lookup. */
+        public synchronized void clear() {
+            for (Map<String, ConversationState> sessions : profiles.values()) {
+                for (ConversationState chat : sessions.values()) chat.invalidate();
+            }
+            profiles.clear();
+        }
     }
 }

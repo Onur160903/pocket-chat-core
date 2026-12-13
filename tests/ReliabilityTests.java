@@ -32,9 +32,9 @@ public final class ReliabilityTests {
     private static void drafts() {
         ConversationState chat = new ConversationState();
         chat.edit("  \t\n");
-        test("Blank input", chat.begin() == null && chat.delivery() == READY);
+        test("Blank input", !chat.canBegin() && chat.begin() == null && chat.delivery() == READY);
         chat.edit("\u2003\u00a0\u202f");
-        test("Unicode spaces alone cannot start a send", chat.begin() == null);
+        test("Unicode spaces alone cannot start a send", !chat.canBegin() && chat.begin() == null);
         chat.edit("first");
         Attempt first = chat.begin();
         test("One outstanding attempt", chat.begin() == null && chat.delivery() == SENDING);
@@ -54,6 +54,33 @@ public final class ReliabilityTests {
         test("Acceptance clears unchanged text exactly once",
                 chat.accepted(third) && chat.draft().isEmpty() && !chat.accepted(third));
         test("Null receipt is inert", !chat.accepted(null) && !chat.rejected(null));
+    }
+
+    private static void dictation() {
+        ConversationState chat = new ConversationState();
+        test("Empty dictation ignored", !chat.appendDraft(null) && !chat.appendDraft("")
+                && !chat.appendDraft("\t\u00a0\u2003") && chat.draft().isEmpty());
+        chat.edit("\u2003");
+        test("First dictation replaces blank input", chat.appendDraft("first")
+                && chat.draft().equals("first") && chat.canBegin());
+        test("Dictation on its own line", chat.appendDraft("second")
+                && chat.draft().equals("first\nsecond"));
+        Attempt sent = chat.begin();
+        test("Ignored input leaves revision untouched", !chat.canBegin()
+                && !chat.appendDraft("\u202f") && chat.accepted(sent) && chat.draft().isEmpty());
+        chat.edit("question");
+        Attempt pending = chat.begin();
+        test("Dictation before receipt", chat.appendDraft("detail")
+                && !chat.canBegin() && pending.text.equals("question") && chat.accepted(pending)
+                && chat.draft().equals("question\ndetail") && chat.canBegin());
+        Attempt next = chat.begin();
+        chat.uncertain(next);
+        test("Dictation during timeout", chat.appendDraft("more") && !chat.canBegin()
+                && chat.delivery() == UNCERTAIN && chat.begin() == null && chat.accepted(next)
+                && chat.draft().equals("question\ndetail\nmore"));
+        Attempt last = chat.begin();
+        test("Dictation after receipt", chat.accepted(last) && chat.appendDraft("next")
+                && chat.draft().equals("next") && chat.canBegin());
     }
 
     private static void recovery() {
@@ -85,19 +112,90 @@ public final class ReliabilityTests {
                 && !a.accepted(next) && a.delivery() == SENDING);
         a.uncertain(retry);
         test("Late acceptance clears unchanged draft", a.accepted(retry) && a.draft().isEmpty());
+        a.edit("unsent");
         store.clear();
+        test("Logout clears every profile and session",
+                a.draft().isEmpty() && b.draft().isEmpty() && c.draft().isEmpty());
+        b.edit("old callback");
+        b.uncertain(bSent);
+        test("Detached chat ignores input and callbacks", !b.appendDraft("late text")
+                && b.draft().isEmpty() && !b.canBegin() && b.begin() == null && !b.rejected(bSent));
         test("Logout detaches old states", store.get("work", "2") != b
                 && store.get("work", "2").draft().isEmpty());
         ConversationState reopened = store.get("work", "2");
         reopened.edit("new account draft");
         Attempt newAttempt = reopened.begin();
         test("Receipt after logout cannot affect another login",
-                !reopened.accepted(bSent) && b.accepted(bSent)
+                !reopened.accepted(bSent) && !b.accepted(bSent)
                 && reopened.draft().equals("new account draft")
                 && reopened.delivery() == SENDING && reopened.accepted(newAttempt));
         mustReject("Unicode blank session", () -> store.get("work", "\u2003\u00a0"));
         mustReject("Blank session", () -> store.get("work", "  "));
         mustReject("Reserved profile", () -> store.get("all", "1"));
+    }
+
+    private static void races() throws Exception {
+        ExecutorService workers = Executors.newFixedThreadPool(3);
+        try {
+            int preservedEdits = 0;
+            int invalidatedChats = 0;
+            for (int i = 0; i < 100; i++) {
+                Store store = new Store();
+                ConversationState chat = store.get("home", "1");
+                chat.edit("sent");
+                Attempt sent = chat.begin();
+                CountDownLatch start = new CountDownLatch(1);
+                Future<Boolean> ack = workers.submit(() -> {
+                    start.await();
+                    return chat.accepted(sent);
+                });
+                Future<Boolean> voice = workers.submit(() -> {
+                    start.await();
+                    return chat.appendDraft("voice");
+                });
+                Future<Boolean> typed = workers.submit(() -> {
+                    start.await();
+                    return chat.appendDraft("second");
+                });
+                start.countDown();
+                boolean accepted = ack.get(5, TimeUnit.SECONDS);
+                boolean appendedVoice = voice.get(5, TimeUnit.SECONDS);
+                boolean appendedSecond = typed.get(5, TimeUnit.SECONDS);
+                if (accepted && appendedVoice && appendedSecond && chat.canBegin()
+                        && Arrays.asList("sent\nvoice\nsecond", "sent\nsecond\nvoice",
+                                "voice\nsecond", "second\nvoice").contains(chat.draft())) {
+                    preservedEdits++;
+                }
+
+                Attempt last = chat.begin();
+                CountDownLatch logout = new CountDownLatch(1);
+                Future<?> clear = workers.submit(() -> {
+                    logout.await();
+                    store.clear();
+                    return null;
+                });
+                Future<?> callback = workers.submit(() -> {
+                    logout.await();
+                    chat.uncertain(last);
+                    chat.accepted(last);
+                    chat.edit("late edit");
+                    chat.appendDraft("late dictation");
+                    chat.begin();
+                    return null;
+                });
+                logout.countDown();
+                clear.get(5, TimeUnit.SECONDS);
+                callback.get(5, TimeUnit.SECONDS);
+                if (last != null && chat.draft().isEmpty() && !chat.canBegin() && chat.begin() == null
+                        && !chat.accepted(last) && !chat.rejected(last) && store.get("home", "1") != chat) {
+                    invalidatedChats++;
+                }
+            }
+            test("Concurrent dictations and receipt preserve both edits", preservedEdits == 100);
+            test("Racing logout prevents stale callbacks from restoring a draft", invalidatedChats == 100);
+        } finally {
+            workers.shutdownNow();
+        }
     }
 
     private static void history() {
@@ -143,9 +241,11 @@ public final class ReliabilityTests {
 
     public static void main(String[] args) throws Exception {
         drafts();
+        dictation();
         recovery();
         history();
         concurrency();
+        races();
         System.out.println("Checks passed: " + passed);
     }
 }

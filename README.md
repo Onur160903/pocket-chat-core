@@ -15,7 +15,7 @@ java -cp build ReliabilityTests
 java -cp build InterruptedSend
 ```
 
-Skip the first command if the directory exists. A successful test run ends with `Checks passed: 27`. The example simulates a dropped connection and a late receipt.
+Skip the first command if the directory exists. A successful test run ends with `Checks passed: 38`. The example simulates a dropped connection and a late receipt.
 
 ```text
 After timeout: UNCERTAIN
@@ -57,6 +57,18 @@ Create one `ConversationState.Store` per signed-in account and server. Share it 
 
 A late receipt must identify the original request reliably. An identical line in a transcript provides no such evidence. If there is no trustworthy receipt, keep the attempt unresolved and explain the uncertainty in the UI. Acceptance says nothing about whether an agent finished a task.
 
+## Android integration
+
+Use `chat.canBegin()` to enable the send button. Always call `begin()` on tap and check its result because the state may have changed.
+
+Capture the chat object when dictation starts. Pass the final transcript to that same object's `appendDraft(text)`, even if the user switches chats. Update the editor only if it still displays that chat. Avoid feeding programmatic UI updates back into `edit`.
+
+- A null or blank result returns false and leaves the draft unchanged.
+- A valid result replaces a blank draft or adds a new line to the existing text. It never triggers a send.
+- An acknowledgement arriving first clears the unchanged sent draft. If dictation arrives first, the full edited draft survives the acknowledgement. Let the user review it before sending again.
+
+On logout, stop callbacks and call `store.clear()`. This discards stored drafts and active attempts. Old chat objects ignore edits and receipts, `canBegin()` returns false and `begin()` returns null. A new lookup creates a fresh chat. Keep callbacks tied to their original chat object so a late callback cannot acquire a fresh one.
+
 ## Read history
 
 - `HistoryRows.visible` expects rows from one conversation. It keeps user and assistant messages with kind empty, `message` or `conversation`. For positive, monotonic server IDs it keeps the first visible occurrence and orders by ID. With any missing ID it preserves input order and keeps all unkeyed rows. Supply finalized rows because streaming edits need their own merge logic.
@@ -64,9 +76,24 @@ A late receipt must identify the original request reliably. An identical line in
 
 ## Limits and testing
 
-The state is local to one process. It cannot provide exactly-once delivery across restarts, devices or independent clients. Use server-side idempotency and reconciliation where available. On logout detach the store with `clear()`, discard outstanding references and close transport callbacks. Stored conversations consume memory until detached. No networking, logging or storage is built in.
+The state is local to one process. It cannot provide exactly-once delivery across restarts, devices or independent clients. Use server-side idempotency and reconciliation where available. No networking, logging or persistent storage is built in.
+
+Each chat serializes draft changes, send attempts, receipts and invalidation on one lock. During `clear()`, the store blocks lookups and invalidates each chat under its lock. When the call returns, all previous chats are inactive. Requests already handed to a transport can still arrive. Release any copies of drafts and attempt objects kept by the UI or transport.
 
 Tests cover concurrent taps, late and stale receipts, edits during sends, profile isolation, new sessions and repeated history. For a useful bug report, provide a minimal event sequence, expected and actual state, and Java version. Use invented text and identifiers only.
+
+For offline CI with JDK 17 and 21 already installed, set `JAVA17_HOME` and `JAVA21_HOME` and run the following in a POSIX shell.
+
+```sh
+set -eu
+mkdir -p build
+for jdk in "$JAVA17_HOME" "$JAVA21_HOME"; do
+    classes=$(mktemp -d build/check.XXXXXX)
+    "$jdk/bin/java" -m jdk.compiler/com.sun.tools.javac.Main -Xlint:all -Werror -encoding UTF-8 -d "$classes" @sources.txt
+    "$jdk/bin/java" -cp "$classes" ReliabilityTests
+    "$jdk/bin/java" -cp "$classes" InterruptedSend
+done
+```
 
 ## Using the library
 
